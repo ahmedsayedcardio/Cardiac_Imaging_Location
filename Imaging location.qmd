@@ -1,0 +1,209 @@
+---
+title: "Place of service"
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: console
+---
+
+#Libraries & Import
+
+```{r}
+library(dplyr)
+library(data.table)
+library(stringr)
+library(scales)
+library(Hmisc)
+library(ggplot2)
+#Combine the data
+total_data <- list.files(path = "Total Data/", full.names = TRUE) %>%
+  lapply(., function(filename) fread(filename) %>%
+           mutate(year = str_extract(filename, "[0-9]+"))) %>%
+  rbindlist
+```
+
+#Mutate columns
+
+```{r}
+.q(n_services = Tot_Srvcs,
+         code = HCPCS_Cd,
+   state = Rndrng_Prvdr_Geo_Desc, 
+   place = Place_Of_Srvc
+   
+   ) -> replace_names
+#Clean up the data
+setnames(total_data, 
+         old = replace_names,
+         new = names(replace_names))
+total_data[, year := as.numeric(year)]
+total_data[, code := as.factor(code)]
+
+```
+
+#Merge
+
+```{r}
+medicare_n <- fread("Medicare Enrollment.csv")
+  
+medicare_n <- medicare_n[MONTH == "Year"]
+medicare_n <- medicare_n[BENE_GEO_LVL == "National"]
+
+replace_names <- .q(year = YEAR,
+         n_part_b = B_ORGNL_MDCR_BENES,
+         state = BENE_STATE_DESC
+         )
+
+setnames(medicare_n, 
+         old = replace_names, 
+         new = names(replace_names))
+
+medicare_n[, n_part_b := as.numeric(n_part_b)]  
+
+merge(total_data,
+      medicare_n[, .(year, n_part_b)],
+      by = "year"
+      ) -> combined
+combined[, prop := Tot_Benes/n_part_b]
+
+```
+
+#CPT codes
+
+```{r}
+pet_string <- c("78431", "78492")
+spect_string <- c("78451", "78452")
+cta_string <- "75574"
+mri_string <- "75563"
+echo_string <- c("93350", "93351")
+
+strings <- list(spect_string, pet_string, cta_string, mri_string, echo_string)
+names(strings) <- c("SPECT", "PET", "CTA", "MRI", "Echo")
+
+```
+
+#Get data by place of service
+
+```{r}
+
+lapply(1:5,
+       function(i)
+         print(total_data[code %in% strings[[i]],
+           .(n = sum(n_services),
+             modality = names(strings)[i]),
+           by = .(year, state, place)])
+       ) -> n_df
+n_df <- rbindlist(n_df)
+
+n_df[state == "National", .(n_services = sum(n)),
+                            by = .(year, place)][, 
+                            prop_services := n_services/sum(n_services)] -> yearly_nat_df
+
+```
+
+#National by modality
+
+```{r}
+library(ggsci)
+library(ggpubr)
+ggplot(n_df[state == "National"], 
+       aes(x = as.numeric(year), y = n, 
+           fill = place %>% rev,
+           color = place %>% rev)) +
+  #Geoms
+  geom_area(lwd = 1, color = "black") +
+  #geom_point(size = 3.5, position = "stack") +
+  facet_wrap(~ modality, ncol = 1, scales = "free_y",
+             strip.position = "right") +
+  #Scales
+  scale_fill_jama(name = "Location", labels = c("Non-facility (office-based)",
+                                                "Facility (hospital-based)")) +
+  scale_color_jama(name = "Location", labels = c("Non-facility (office-based)",
+                                                "Facility (hospital-based)")) +
+  scale_x_continuous(name = "Year", breaks = seq(1, 10001, 1)) +
+  scale_y_continuous(name = "Number of scans",
+                     labels = function(x) comma(x)) +
+    theme_pubclean() +
+  theme(text = element_text(size = 23),
+      plot.title=element_text(face = "bold",hjust = 0.5, size = 18),
+      plot.subtitle = element_text(face = "bold", size = 10, hjust = 0.0, color = "grey45"),
+      axis.text.x = element_text(size = 16, face = "bold"),
+      axis.text.y = element_text(size = 14, face = "bold"),
+      axis.title.x = element_text(size = 25, face = "bold"),
+      axis.title.y = element_text(size = 18, face = "bold"),
+      axis.line = element_line(colour = "black", linewidth = 1.2),
+      plot.margin = margin(0.5, 1, 0.5, 1, "cm"),
+      strip.text = element_text(face = "bold"),
+      strip.background = element_rect(fill = "grey90"),
+      legend.position = "bottom",
+      legend.title = element_text(size = 18, face = "bold"),
+      legend.text = element_text(size = 16, face = "bold"),
+      legend.key.width = unit(4, "cm"),
+      legend.key.height = unit(0.75, "cm"),
+      legend.background = element_rect(fill = "transparent"),
+      legend.key = element_rect(fill = "transparent"),
+      panel.spacing = unit(1, "lines")
+      ) -> modalities_change_fig
+
+ggsave("Place of service/Figure 1.pdf",
+       dpi = 600,
+       width = 16,
+       height = 9)
+
+
+```
+
+#Geographic
+
+##Data
+
+```{r}
+library(usmap)
+library(ggh4x)
+
+n_df[, .(prop = 
+                       100*(sum(n[place == "O"])/sum(n))
+                       ),
+     by = state] -> state_prop_df
+
+
+state_prop_df[, prop_cut := cut(prop,
+                                breaks = c(0, 10, 20, 30, 40, 50, 60, 70, 80, 100),
+                                labels = c("<10%", "10 to 20%", "20 to 30%",
+                                           "30 to 40%", "40 to 50%", "50 to 60%",
+                                           "60 to 70%", "70 to 80%", ">80%"))]
+
+```
+
+##Plot
+
+```{r}
+plot_usmap(regions = "states",
+           data = state_prop_df[year == 2023 & state %in% (us_map()$full %>% unique)],
+           values = "prop_cut") +
+  scale_fill_brewer(palette = "RdYlBu",
+                    direction = -1,
+                    name = "Proportion of scans \nin an office setting") +
+  ggtitle(waiver()) +
+  #Customize theme
+  theme(
+    legend.text = element_text(size = 14, face = "bold"), 
+    legend.title = element_text(size = 14, face = "bold"),
+    legend.background = element_blank(), 
+    legend.key = element_blank(),
+    legend.position = c(0.86, 0.1),
+    plot.title=element_text(face = "bold", hjust = 0.5, size = 25),
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    panel.background = element_blank(),
+    axis.title = element_blank()) +
+  force_panelsizes(rows = unit(10, "in"),
+                   cols = unit(16, "in")) -> us_map_all_modalities_fig
+
+ggsave("Place of service/Figure 2.pdf",
+       dpi = 600,
+       width = 16,
+       height = 9)
+  
+
+```
